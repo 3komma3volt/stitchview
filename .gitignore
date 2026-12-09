@@ -1,0 +1,22 @@
+# Rust build output
+/target/
+
+# IDE and editor settings
+.vscode/
+.idea/
+*.suo
+*.user
+*.sln.docstates
+
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Crash dumps and logs
+*.dmp
+*.log
+
+# Rust backup and temporary files
+*.rs.bk
+*.pdb
