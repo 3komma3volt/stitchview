@@ -18,7 +18,7 @@ pub struct Movement {
     pub color_index: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct ColorRgb {
     pub r: u8,
     pub g: u8,

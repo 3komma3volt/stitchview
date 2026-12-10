@@ -1,13 +1,14 @@
 use std::fmt;
+use std::path::Path;
 
-use rustitch::{StitchCommand, pes};
+use rustitch::{StitchCommand, jef, pes, vp3};
 
 use crate::model::{
     ColorRgb, EmbroideryPattern, Movement, MovementKind, PatternBounds, PatternPoint,
 };
 
-pub trait PesParser: Send + Sync {
-    fn parse(&self, data: &[u8]) -> Result<EmbroideryPattern, ParseError>;
+pub trait EmbroideryParser: Send + Sync {
+    fn parse(&self, path: &Path, data: &[u8]) -> Result<EmbroideryPattern, ParseError>;
 }
 
 #[derive(Clone, Debug)]
@@ -27,10 +28,34 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-pub struct RustitchPesParser;
+pub struct RustitchEmbroideryParser;
 
-impl PesParser for RustitchPesParser {
-    fn parse(&self, data: &[u8]) -> Result<EmbroideryPattern, ParseError> {
+impl EmbroideryParser for RustitchEmbroideryParser {
+    fn parse(&self, path: &Path, data: &[u8]) -> Result<EmbroideryPattern, ParseError> {
+        match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("pes") => self.parse_pes(data),
+            Some("jef") => {
+                let (commands, colors) =
+                    jef::parse(data).map_err(|error| ParseError::new(error.to_string()))?;
+                convert_commands(&commands, colors, "JEF")
+            }
+            Some("vp3") => {
+                let (commands, colors) =
+                    vp3::parse(data).map_err(|error| ParseError::new(error.to_string()))?;
+                convert_commands(&commands, colors, "VP3")
+            }
+            _ => Err(ParseError::new("Unsupported embroidery file format.")),
+        }
+    }
+}
+
+impl RustitchEmbroideryParser {
+    fn parse_pes(&self, data: &[u8]) -> Result<EmbroideryPattern, ParseError> {
         let design = pes::parse(data).map_err(|error| ParseError::new(error.to_string()))?;
         let stitch_data_offset = design.header.pec_offset as usize + 532;
         let stitch_data = data
@@ -44,6 +69,23 @@ impl PesParser for RustitchPesParser {
 fn convert_design(
     design: &pes::PesDesign,
     commands: &[StitchCommand],
+) -> Result<EmbroideryPattern, ParseError> {
+    let colors = design
+        .pec_header
+        .color_indices
+        .iter()
+        .map(|&index| {
+            let palette_index = (index as usize).min(pes::PEC_PALETTE.len() - 1);
+            pes::PEC_PALETTE[palette_index]
+        })
+        .collect();
+    convert_commands(commands, colors, "PES")
+}
+
+fn convert_commands(
+    commands: &[StitchCommand],
+    colors: Vec<(u8, u8, u8)>,
+    format_name: &str,
 ) -> Result<EmbroideryPattern, ParseError> {
     let mut x = 0.0_f32;
     let mut y = 0.0_f32;
@@ -93,21 +135,10 @@ fn convert_design(
     }
 
     if stitch_count == 0 {
-        return Err(ParseError::new(
-            "The PES file contains no renderable stitches.",
-        ));
+        return Err(ParseError::new(format!(
+            "The {format_name} file contains no renderable stitches."
+        )));
     }
-
-    let colors = design
-        .pec_header
-        .color_indices
-        .iter()
-        .map(|&index| {
-            let palette_index = (index as usize).min(pes::PEC_PALETTE.len() - 1);
-            let (r, g, b) = pes::PEC_PALETTE[palette_index];
-            ColorRgb { r, g, b }
-        })
-        .collect::<Vec<_>>();
 
     let mut color_section_count = 0_usize;
     let mut previous_color = None;
@@ -123,7 +154,10 @@ fn convert_design(
 
     Ok(EmbroideryPattern {
         movements,
-        colors,
+        colors: colors
+            .into_iter()
+            .map(|(r, g, b)| ColorRgb { r, g, b })
+            .collect(),
         bounds: PatternBounds {
             min_x: normal_min.x,
             max_x: normal_max.x,
@@ -273,5 +307,57 @@ mod tests {
                 StitchCommand::End
             ]
         ));
+    }
+
+    #[test]
+    fn parses_jef_with_format_specific_decoder() {
+        let mut data = vec![0_u8; 120];
+        data[0..4].copy_from_slice(&120_u32.to_le_bytes());
+        data[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        data[116..120].copy_from_slice(&0_i32.to_le_bytes());
+        data.extend_from_slice(&[10, 20, 0x80, 0x10]);
+
+        let pattern = RustitchEmbroideryParser
+            .parse(Path::new("design.JEF"), &data)
+            .unwrap();
+
+        assert_eq!(pattern.stitch_count, 1);
+        assert_eq!(pattern.movements[0].to, PatternPoint { x: 10.0, y: -20.0 });
+    }
+
+    #[test]
+    fn parses_vp3_with_format_specific_decoder() {
+        let mut data = b"%vsm%".to_vec();
+        data.extend_from_slice(b"xxPP");
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(&0_u16.to_be_bytes());
+        data.extend_from_slice(&1_u16.to_be_bytes());
+
+        data.extend_from_slice(&[0, 5, 0]);
+        data.extend_from_slice(&46_u32.to_be_bytes());
+        data.extend_from_slice(&0_i32.to_be_bytes());
+        data.extend_from_slice(&0_i32.to_be_bytes());
+        data.extend_from_slice(&[1, 0, 200, 100, 50, 0, 0, 0]);
+        data.extend_from_slice(&[0, 0]);
+        for _ in 0..3 {
+            data.extend_from_slice(&0_u16.to_be_bytes());
+        }
+        data.extend_from_slice(&[0; 18]);
+        data.extend_from_slice(&[10, 20, 0x80, 0x03]);
+
+        let pattern = RustitchEmbroideryParser
+            .parse(Path::new("design.vp3"), &data)
+            .unwrap();
+
+        assert_eq!(pattern.stitch_count, 1);
+        assert_eq!(pattern.movements[0].to, PatternPoint { x: 10.0, y: 20.0 });
+        assert_eq!(
+            pattern.colors,
+            vec![ColorRgb {
+                r: 200,
+                g: 100,
+                b: 50
+            }]
+        );
     }
 }

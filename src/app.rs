@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -6,7 +7,7 @@ use std::thread;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
 
 use crate::model::{EmbroideryPattern, MovementKind};
-use crate::parser::{PesParser, RustitchPesParser};
+use crate::parser::{EmbroideryParser, RustitchEmbroideryParser};
 use crate::viewport::Viewport;
 
 const PATTERN_UNITS_PER_MM: f32 = 10.0;
@@ -28,17 +29,112 @@ struct LoadedPattern {
 type LoadResult = Result<LoadedPattern, (PathBuf, String)>;
 const SHOW_COLORS_STORAGE_KEY: &str = "stitchview.show_colors";
 const SHOW_GRID_STORAGE_KEY: &str = "stitchview.show_grid";
+const DARK_BACKGROUND_STORAGE_KEY: &str = "stitchview.dark_background";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationDirection {
+    Previous,
+    Next,
+}
+
+#[derive(Clone, Copy)]
+struct CanvasPalette {
+    background: Color32,
+    ruler_background: Color32,
+    border: Color32,
+    ink: Color32,
+    placeholder: Color32,
+    jump: Color32,
+    minor_grid: Color32,
+    major_grid: Color32,
+}
+
+fn canvas_palette(dark: bool) -> CanvasPalette {
+    if dark {
+        CanvasPalette {
+            background: Color32::from_rgb(28, 30, 32),
+            ruler_background: Color32::from_rgb(40, 43, 46),
+            border: Color32::from_rgb(82, 86, 90),
+            ink: Color32::from_rgb(220, 222, 218),
+            placeholder: Color32::from_rgb(160, 164, 160),
+            jump: Color32::from_rgb(155, 160, 165),
+            minor_grid: Color32::from_rgba_unmultiplied(180, 190, 195, 34),
+            major_grid: Color32::from_rgba_unmultiplied(200, 210, 215, 64),
+        }
+    } else {
+        CanvasPalette {
+            background: Color32::from_rgb(248, 248, 246),
+            ruler_background: Color32::from_rgb(238, 238, 234),
+            border: Color32::from_rgb(190, 190, 185),
+            ink: Color32::from_rgb(70, 70, 65),
+            placeholder: Color32::from_rgb(110, 110, 105),
+            jump: Color32::from_rgb(135, 135, 135),
+            minor_grid: Color32::from_rgba_unmultiplied(120, 130, 135, 36),
+            major_grid: Color32::from_rgba_unmultiplied(90, 105, 110, 65),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FileNavigation {
+    files: Vec<PathBuf>,
+    current: Option<usize>,
+}
+
+impl FileNavigation {
+    fn set_path(&mut self, path: &Path) {
+        self.files =
+            neighboring_embroidery_files(path).unwrap_or_else(|_| vec![path.to_path_buf()]);
+        self.current = self
+            .files
+            .iter()
+            .position(|candidate| candidate == path || candidate.file_name() == path.file_name())
+            .or_else(|| {
+                self.files.push(path.to_path_buf());
+                self.files.sort_by(compare_file_names);
+                self.files.iter().position(|candidate| candidate == path)
+            });
+    }
+
+    fn neighbor(&self, direction: NavigationDirection) -> Option<PathBuf> {
+        let current = self.current?;
+        let neighbor = match direction {
+            NavigationDirection::Previous => current.checked_sub(1)?,
+            NavigationDirection::Next => current.checked_add(1)?,
+        };
+        self.files.get(neighbor).cloned()
+    }
+
+    fn position(&self) -> Option<(PathBuf, usize, usize)> {
+        let current = self.current?;
+        Some((
+            self.files.get(current)?.clone(),
+            current + 1,
+            self.files.len(),
+        ))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UsedColor {
+    color: Color32,
+    first_color_index: usize,
+    stitch_count: usize,
+}
 
 #[derive(Default)]
 pub struct StitchViewApp {
     pattern: Option<LoadedPattern>,
     error: Option<String>,
     receiver: Option<Receiver<LoadResult>>,
+    loading_path: Option<PathBuf>,
+    file_navigation: FileNavigation,
     viewport: Viewport,
     mode: ViewMode,
     fit_pending: bool,
     show_colors: bool,
     show_grid: bool,
+    dark_background: bool,
 }
 
 impl StitchViewApp {
@@ -50,6 +146,9 @@ impl StitchViewApp {
             show_grid: storage
                 .and_then(|storage| storage.get_string(SHOW_GRID_STORAGE_KEY))
                 .is_some_and(|value| value == "true"),
+            dark_background: storage
+                .and_then(|storage| storage.get_string(DARK_BACKGROUND_STORAGE_KEY))
+                .is_some_and(|value| value == "true"),
             ..Self::default()
         };
         if let Some(path) = path {
@@ -60,7 +159,7 @@ impl StitchViewApp {
 
     fn open_file(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("PES-Stickdatei", &["pes"])
+            .add_filter("Embroidery files", &["pes", "jef", "vp3"])
             .pick_file()
         else {
             return;
@@ -70,21 +169,39 @@ impl StitchViewApp {
     }
 
     fn load_path(&mut self, path: PathBuf) {
-        if !is_pes_file(&path) {
-            self.error = Some(format!("{} is not a PES file.", path.display()));
+        if !is_supported_file(&path) {
+            self.error = Some(format!(
+                "{} is not a supported embroidery file.",
+                path.display()
+            ));
             return;
         }
 
+        if self.loading_path.as_ref() == Some(&path) {
+            return;
+        }
+        if self
+            .pattern
+            .as_ref()
+            .is_some_and(|loaded| self.receiver.is_none() && loaded.path == path)
+        {
+            self.file_navigation.set_path(&path);
+            self.error = None;
+            return;
+        }
+
+        self.file_navigation.set_path(&path);
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
+        self.loading_path = Some(path.clone());
         self.error = None;
 
         thread::spawn(move || {
             let result = std::fs::read(&path)
                 .map_err(|error| (path.clone(), format!("The file could not be read: {error}")))
                 .and_then(|data| {
-                    RustitchPesParser
-                        .parse(&data)
+                    RustitchEmbroideryParser
+                        .parse(&path, &data)
                         .map(|pattern| LoadedPattern {
                             path: path.clone(),
                             pattern,
@@ -92,7 +209,7 @@ impl StitchViewApp {
                         .map_err(|error| {
                             (
                                 path.clone(),
-                                format!("The PES file could not be processed: {error}"),
+                                format!("The embroidery file could not be processed: {error}"),
                             )
                         })
                 });
@@ -110,7 +227,7 @@ impl StitchViewApp {
                 .collect::<Vec<_>>()
         });
 
-        if let Some(path) = paths.into_iter().find(|path| is_pes_file(path)) {
+        if let Some(path) = paths.into_iter().find(|path| is_supported_file(path)) {
             self.load_path(path);
         } else if let Some(path) = ui.input(|input| {
             input
@@ -120,7 +237,7 @@ impl StitchViewApp {
                 .map(|file| file.path().to_path_buf())
         }) {
             self.error = Some(format!(
-                "{} is not a PES file. Please drop a file with the .pes extension.",
+                "{} is not supported. Please drop a PES, JEF, or VP3 file.",
                 path.display()
             ));
         }
@@ -135,17 +252,53 @@ impl StitchViewApp {
             Ok(Ok(loaded)) => {
                 self.pattern = Some(loaded);
                 self.receiver = None;
+                self.loading_path = None;
                 self.fit_pending = true;
             }
             Ok(Err((path, message))) => {
                 self.error = Some(format!("{}: {message}", path.display()));
                 self.receiver = None;
+                self.loading_path = None;
+                if let Some(loaded) = &self.pattern {
+                    self.file_navigation.set_path(&loaded.path);
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.error = Some("The loading operation ended unexpectedly.".to_owned());
                 self.receiver = None;
+                self.loading_path = None;
+                if let Some(loaded) = &self.pattern {
+                    self.file_navigation.set_path(&loaded.path);
+                }
             }
+        }
+    }
+
+    fn navigate(&mut self, direction: NavigationDirection) {
+        if self.receiver.is_some() {
+            return;
+        }
+
+        if let Some(path) = self.file_navigation.neighbor(direction) {
+            self.load_path(path);
+        }
+    }
+
+    fn handle_navigation_keys(&mut self, ui: &Ui) {
+        if self.receiver.is_some() || ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+
+        let direction = ui.input_mut(|input| {
+            navigation_direction(
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+                false,
+            )
+        });
+        if let Some(direction) = direction {
+            self.navigate(direction);
         }
     }
 
@@ -153,7 +306,7 @@ impl StitchViewApp {
         ui.horizontal(|ui| {
             let loading = self.receiver.is_some();
             ui.add_enabled_ui(!loading, |ui| {
-                if ui.button("Open PES file…").clicked() {
+                if ui.button("Open embroidery file…").clicked() {
                     self.open_file();
                 }
             });
@@ -194,6 +347,15 @@ impl StitchViewApp {
                 self.show_grid = !self.show_grid;
             }
 
+            let background_label = if self.dark_background {
+                "Light Background"
+            } else {
+                "Dark Background"
+            };
+            if ui.button(background_label).clicked() {
+                self.dark_background = !self.dark_background;
+            }
+
             if loading {
                 ui.add_space(8.0);
                 ui.spinner();
@@ -222,18 +384,13 @@ impl StitchViewApp {
         ui.separator();
 
         let Some(loaded) = &self.pattern else {
-            ui.label("No PES file opened yet.");
+            ui.label("No embroidery file opened yet.");
             return;
         };
 
-        let mut stitch_counts = BTreeMap::<usize, usize>::new();
-        for movement in &loaded.pattern.movements {
-            if movement.kind == MovementKind::Stitch {
-                *stitch_counts.entry(movement.color_index).or_default() += 1;
-            }
-        }
+        let used_colors = grouped_used_colors(&loaded.pattern);
 
-        if stitch_counts.is_empty() {
+        if used_colors.is_empty() {
             ui.label("No used colors found.");
             return;
         }
@@ -241,39 +398,77 @@ impl StitchViewApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (color_index, stitch_count) in stitch_counts {
-                    let color = loaded
-                        .pattern
-                        .colors
-                        .get(color_index)
-                        .map_or(Color32::DARK_GRAY, |color| {
-                            Color32::from_rgb(color.r, color.g, color.b)
-                        });
-
+                for used_color in used_colors {
                     ui.horizontal(|ui| {
                         let (swatch_rect, swatch_response) =
                             ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::hover());
                         swatch_response.on_hover_text(format!(
                             "RGB({}, {}, {})",
-                            color.r(),
-                            color.g(),
-                            color.b()
+                            used_color.color.r(),
+                            used_color.color.g(),
+                            used_color.color.b()
                         ));
                         ui.painter().rect(
                             swatch_rect,
                             3.0,
-                            color,
+                            used_color.color,
                             Stroke::new(1.0, Color32::from_rgb(90, 90, 90)),
                             egui::StrokeKind::Inside,
                         );
                         ui.label(format!(
-                            "Color {}\n{stitch_count} stitches",
-                            color_index + 1
+                            "Color {}\n{} stitches",
+                            used_color.first_color_index + 1,
+                            used_color.stitch_count
                         ));
                     });
                     ui.add_space(4.0);
                 }
             });
+    }
+
+    fn bottom_bar(&mut self, ui: &mut Ui) {
+        let loading = self.receiver.is_some();
+        let previous = self.file_navigation.neighbor(NavigationDirection::Previous);
+        let next = self.file_navigation.neighbor(NavigationDirection::Next);
+        let position = self.file_navigation.position();
+        let mut direction_clicked = None;
+
+        ui.columns(3, |columns| {
+            columns[0].with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !loading && previous.is_some(),
+                        egui::Button::new("Previous file"),
+                    )
+                    .clicked()
+                {
+                    direction_clicked = Some(NavigationDirection::Previous);
+                }
+            });
+            columns[1].vertical_centered(|ui| {
+                if let Some((path, current, total)) = position {
+                    let filename = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    ui.label(format!("{filename} ({current} of {total})"));
+                } else {
+                    ui.label("No file open");
+                }
+            });
+            columns[2].with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!loading && next.is_some(), egui::Button::new("Next file"))
+                    .clicked()
+                {
+                    direction_clicked = Some(NavigationDirection::Next);
+                }
+            });
+        });
+
+        if let Some(direction) = direction_clicked {
+            self.navigate(direction);
+        }
     }
 
     fn drawing_area(&mut self, ui: &mut Ui) {
@@ -285,11 +480,12 @@ impl StitchViewApp {
             canvas.max,
         );
 
-        painter.rect_filled(canvas, 0.0, Color32::from_rgb(248, 248, 246));
+        let palette = canvas_palette(self.dark_background);
+        painter.rect_filled(canvas, 0.0, palette.background);
         painter.rect_stroke(
             canvas,
             0.0,
-            Stroke::new(1.0, Color32::from_rgb(210, 210, 205)),
+            Stroke::new(1.0, palette.border),
             egui::StrokeKind::Inside,
         );
 
@@ -297,14 +493,14 @@ impl StitchViewApp {
             let message = if self.receiver.is_some() {
                 "File is loading…"
             } else {
-                "Open a PES file to display the pattern."
+                "Open an embroidery file to display the pattern."
             };
             painter.text(
                 canvas.center(),
                 egui::Align2::CENTER_CENTER,
                 message,
                 egui::FontId::proportional(18.0),
-                Color32::from_rgb(110, 110, 105),
+                palette.placeholder,
             );
             return;
         };
@@ -338,7 +534,13 @@ impl StitchViewApp {
         };
 
         if self.show_grid {
-            paint_grid(&painter, plot, self.viewport, loaded.pattern.bounds);
+            paint_grid(
+                &painter,
+                plot,
+                self.viewport,
+                loaded.pattern.bounds,
+                palette,
+            );
         }
 
         for movement in &loaded.pattern.movements {
@@ -358,13 +560,7 @@ impl StitchViewApp {
 
             match (movement.kind, thread_mode) {
                 (MovementKind::Jump, false) => {
-                    paint_dashed_line(
-                        &painter,
-                        from,
-                        to,
-                        Color32::from_rgb(135, 135, 135),
-                        line_width,
-                    );
+                    paint_dashed_line(&painter, from, to, palette.jump, line_width);
                 }
                 (MovementKind::Stitch, false) => {
                     painter.line_segment([from, to], Stroke::new(line_width, color));
@@ -379,7 +575,14 @@ impl StitchViewApp {
             }
         }
 
-        paint_rulers(&painter, canvas, plot, self.viewport, loaded.pattern.bounds);
+        paint_rulers(
+            &painter,
+            canvas,
+            plot,
+            self.viewport,
+            loaded.pattern.bounds,
+            palette,
+        );
     }
 }
 
@@ -397,21 +600,111 @@ impl eframe::App for StitchViewApp {
                 .default_size(220.0)
                 .show(ui, |ui| self.color_panel(ui));
         }
+        egui::Panel::bottom("file-navigation").show(ui, |ui| self.bottom_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| self.drawing_area(ui));
 
+        self.handle_navigation_keys(ui);
         self.poll_load();
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(SHOW_COLORS_STORAGE_KEY, self.show_colors.to_string());
         storage.set_string(SHOW_GRID_STORAGE_KEY, self.show_grid.to_string());
+        storage.set_string(
+            DARK_BACKGROUND_STORAGE_KEY,
+            self.dark_background.to_string(),
+        );
     }
 }
 
-fn is_pes_file(path: &Path) -> bool {
+fn is_supported_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pes"))
+        .is_some_and(|extension| {
+            ["pes", "jef", "vp3"]
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
+}
+
+fn neighboring_embroidery_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut files = std::fs::read_dir(parent)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_supported_file(path))
+        .collect::<Vec<_>>();
+    files.sort_by(compare_file_names);
+    Ok(files)
+}
+
+fn compare_file_names(left: &PathBuf, right: &PathBuf) -> Ordering {
+    let left_name = left.file_name().unwrap_or_default().to_string_lossy();
+    let right_name = right.file_name().unwrap_or_default().to_string_lossy();
+    left_name
+        .to_lowercase()
+        .cmp(&right_name.to_lowercase())
+        .then_with(|| left_name.cmp(&right_name))
+        .then_with(|| left.cmp(right))
+}
+
+fn navigation_direction(
+    previous_pressed: bool,
+    next_pressed: bool,
+    text_input_focused: bool,
+) -> Option<NavigationDirection> {
+    if text_input_focused {
+        None
+    } else if previous_pressed {
+        Some(NavigationDirection::Previous)
+    } else if next_pressed {
+        Some(NavigationDirection::Next)
+    } else {
+        None
+    }
+}
+
+fn grouped_used_colors(pattern: &EmbroideryPattern) -> Vec<UsedColor> {
+    #[derive(Hash, PartialEq, Eq)]
+    enum ColorIdentity {
+        Parsed(crate::model::ColorRgb),
+        Missing(usize),
+    }
+
+    let mut positions = HashMap::<ColorIdentity, usize>::new();
+    let mut used_colors = Vec::<UsedColor>::new();
+
+    for movement in &pattern.movements {
+        if movement.kind != MovementKind::Stitch {
+            continue;
+        }
+
+        let identity = pattern
+            .colors
+            .get(movement.color_index)
+            .copied()
+            .map(ColorIdentity::Parsed)
+            .unwrap_or(ColorIdentity::Missing(movement.color_index));
+        if let Some(position) = positions.get(&identity) {
+            used_colors[*position].stitch_count += 1;
+            continue;
+        }
+
+        let color = pattern
+            .colors
+            .get(movement.color_index)
+            .map_or(Color32::DARK_GRAY, |color| {
+                Color32::from_rgb(color.r, color.g, color.b)
+            });
+        positions.insert(identity, used_colors.len());
+        used_colors.push(UsedColor {
+            color,
+            first_color_index: movement.color_index,
+            stitch_count: 1,
+        });
+    }
+
+    used_colors
 }
 
 fn paint_rulers(
@@ -420,10 +713,11 @@ fn paint_rulers(
     plot: Rect,
     viewport: Viewport,
     bounds: crate::model::PatternBounds,
+    palette: CanvasPalette,
 ) {
-    let background = Color32::from_rgb(238, 238, 234);
-    let border = Color32::from_rgb(190, 190, 185);
-    let ink = Color32::from_rgb(70, 70, 65);
+    let background = palette.ruler_background;
+    let border = palette.border;
+    let ink = palette.ink;
     let font = egui::FontId::monospace(10.0);
     let top_ruler = Rect::from_min_max(
         Pos2::new(plot.left(), canvas.top()),
@@ -524,6 +818,7 @@ fn paint_rulers(
             .x,
         format!("{} mm", format_dimension_mm(width_mm)),
         true,
+        ink,
     );
     paint_ruler_end(
         painter,
@@ -536,6 +831,7 @@ fn paint_rulers(
             .y,
         format!("{} mm", format_dimension_mm(height_mm)),
         false,
+        ink,
     );
 
     painter.line_segment(
@@ -554,8 +850,8 @@ fn paint_ruler_end(
     position: f32,
     label: String,
     horizontal: bool,
+    ink: Color32,
 ) {
-    let ink = Color32::from_rgb(45, 45, 42);
     let font = egui::FontId::monospace(10.0);
     let stroke = Stroke::new(1.5, ink);
 
@@ -603,14 +899,15 @@ fn paint_grid(
     plot: Rect,
     viewport: Viewport,
     bounds: crate::model::PatternBounds,
+    palette: CanvasPalette,
 ) {
     let major_step_mm = nice_ruler_step_mm(viewport.scaled_width(PATTERN_UNITS_PER_MM), 70.0);
     let minor_step_mm = major_step_mm / 5.0;
     let step = minor_step_mm * PATTERN_UNITS_PER_MM;
     let world_top_left = viewport.to_world(plot.left_top());
     let world_bottom_right = viewport.to_world(plot.right_bottom());
-    let minor_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 130, 135, 36));
-    let major_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 105, 110, 65));
+    let minor_stroke = Stroke::new(1.0, palette.minor_grid);
+    let major_stroke = Stroke::new(1.0, palette.major_grid);
 
     let origin_x = bounds.min_x;
     let origin_y = bounds.max_y;
@@ -721,7 +1018,15 @@ fn paint_dashed_line(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color
 
 #[cfg(test)]
 mod tests {
-    use super::{format_dimension_mm, nice_ruler_step_mm};
+    use std::path::PathBuf;
+
+    use super::{
+        FileNavigation, NavigationDirection, format_dimension_mm, grouped_used_colors,
+        is_supported_file, navigation_direction, nice_ruler_step_mm,
+    };
+    use crate::model::{
+        ColorRgb, EmbroideryPattern, Movement, MovementKind, PatternBounds, PatternPoint,
+    };
 
     #[test]
     fn chooses_readable_ruler_step() {
@@ -733,5 +1038,133 @@ mod tests {
     fn formats_exact_end_dimension() {
         assert_eq!(format_dimension_mm(125.0), "125");
         assert_eq!(format_dimension_mm(125.4), "125.4");
+    }
+
+    #[test]
+    fn recognizes_all_supported_embroidery_extensions() {
+        assert!(is_supported_file(&PathBuf::from("design.pes")));
+        assert!(is_supported_file(&PathBuf::from("design.JEF")));
+        assert!(is_supported_file(&PathBuf::from("design.vP3")));
+        assert!(!is_supported_file(&PathBuf::from("design.dst")));
+    }
+
+    #[test]
+    fn finds_previous_and_next_files_without_wrapping() {
+        let navigation = FileNavigation {
+            files: ["a.pes", "b.pes", "c.pes"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            current: Some(1),
+        };
+
+        assert_eq!(
+            navigation.neighbor(NavigationDirection::Previous),
+            Some(PathBuf::from("a.pes"))
+        );
+        assert_eq!(
+            navigation.neighbor(NavigationDirection::Next),
+            Some(PathBuf::from("c.pes"))
+        );
+
+        let first = FileNavigation {
+            current: Some(0),
+            ..navigation
+        };
+        assert_eq!(first.neighbor(NavigationDirection::Previous), None);
+        let last = FileNavigation {
+            files: vec![
+                PathBuf::from("a.pes"),
+                PathBuf::from("b.pes"),
+                PathBuf::from("c.pes"),
+            ],
+            current: Some(2),
+        };
+        assert_eq!(last.neighbor(NavigationDirection::Next), None);
+    }
+
+    #[test]
+    fn ignores_navigation_keys_while_text_input_is_focused() {
+        assert_eq!(navigation_direction(true, false, true), None);
+        assert_eq!(navigation_direction(false, true, true), None);
+    }
+
+    #[test]
+    fn groups_identical_colors_in_first_seen_order() {
+        let pattern = pattern_with_colors(
+            vec![
+                ColorRgb {
+                    r: 10,
+                    g: 20,
+                    b: 30,
+                },
+                ColorRgb {
+                    r: 40,
+                    g: 50,
+                    b: 60,
+                },
+                ColorRgb {
+                    r: 10,
+                    g: 20,
+                    b: 30,
+                },
+            ],
+            &[0, 1, 2, 0],
+        );
+
+        let colors = grouped_used_colors(&pattern);
+
+        assert_eq!(colors.len(), 2);
+        assert_eq!(colors[0].first_color_index, 0);
+        assert_eq!(colors[0].color, eframe::egui::Color32::from_rgb(10, 20, 30));
+        assert_eq!(colors[0].stitch_count, 3);
+        assert_eq!(colors[1].first_color_index, 1);
+        assert_eq!(colors[1].stitch_count, 1);
+    }
+
+    #[test]
+    fn keeps_distinct_colors_separate() {
+        let pattern = pattern_with_colors(
+            vec![ColorRgb { r: 1, g: 2, b: 3 }, ColorRgb { r: 1, g: 2, b: 4 }],
+            &[0, 1, 0],
+        );
+
+        let colors = grouped_used_colors(&pattern);
+
+        assert_eq!(colors.len(), 2);
+        assert_eq!(colors[0].color, eframe::egui::Color32::from_rgb(1, 2, 3));
+        assert_eq!(colors[0].stitch_count, 2);
+        assert_eq!(colors[1].color, eframe::egui::Color32::from_rgb(1, 2, 4));
+        assert_eq!(colors[1].stitch_count, 1);
+    }
+
+    fn pattern_with_colors(colors: Vec<ColorRgb>, color_indices: &[usize]) -> EmbroideryPattern {
+        EmbroideryPattern {
+            movements: color_indices
+                .iter()
+                .enumerate()
+                .map(|(index, &color_index)| Movement {
+                    from: PatternPoint {
+                        x: index as f32,
+                        y: 0.0,
+                    },
+                    to: PatternPoint {
+                        x: index as f32 + 1.0,
+                        y: 0.0,
+                    },
+                    kind: MovementKind::Stitch,
+                    color_index,
+                })
+                .collect(),
+            colors,
+            bounds: PatternBounds {
+                min_x: 0.0,
+                max_x: color_indices.len() as f32,
+                min_y: 0.0,
+                max_y: 0.0,
+            },
+            stitch_count: color_indices.len(),
+            color_section_count: color_indices.len(),
+        }
     }
 }

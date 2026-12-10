@@ -14,7 +14,7 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1100.0, 750.0])
         .with_drag_and_drop(true);
 
-    match eframe::icon_data::from_png_bytes(include_bytes!("../appicon.png")) {
+    match eframe::icon_data::from_png_bytes(include_bytes!("../assets/appicon.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),
         Err(error) => eprintln!("The application icon could not be loaded: {error}"),
     }
