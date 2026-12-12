@@ -9,7 +9,7 @@ Small cross-platform desktop prototype for viewing PES, JEF, and VP3 embroidery 
 ## Features
 
 - Open PES, JEF, and VP3 files from the native dialog, drag and drop, or **Open with**.
-- Load patterns in the background and display stitching in line or simulated thread view.
+- Load patterns in the background and display stitching in line view or a shaded, rounded thread view.
 - Preserve stitch order, jump movements, thread colors, and stitch counts.
 - Navigate between supported files in the current folder using bottom buttons or arrow keys.
 - Zoom, pan, and fit patterns to the drawing area.
@@ -55,6 +55,6 @@ The evaluation is based on `rustitch` 0.2.2. PES continues to use StitchView's v
 - PES is read through the embedded PEC stitch stream. Extended PES vector content, metadata, or data outside the PEC block is not rendered as embroidery movement.
 - JEF and VP3 are rendered from their supported stitch streams using the decoder behavior available in `rustitch`.
 - PEC colors are converted to RGB using the palette provided by `rustitch`. They may differ from physical thread colors.
-- Thread view is a simple graphic simulation with wider lines and rounded ends; it is not a fabric or material simulation.
+- Thread view uses layered shadow, edge shading, and highlights to suggest thread volume; it is not a fabric or material simulation.
 - Drawing is synchronous, while file reading and parsing run in the background. Very large files may still produce many lines during rendering.
 - Rulers use 10 pattern units per millimeter.

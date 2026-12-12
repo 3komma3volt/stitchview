@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -115,11 +115,42 @@ impl FileNavigation {
     }
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum ColorIdentity {
+    Parsed(crate::model::ColorRgb),
+    Missing(usize),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct UsedColor {
+    identity: ColorIdentity,
     color: Color32,
     first_color_index: usize,
     stitch_count: usize,
+}
+
+#[derive(Default)]
+struct ColorDisplayState {
+    hidden: HashSet<ColorIdentity>,
+    hovered: Option<ColorIdentity>,
+}
+
+impl ColorDisplayState {
+    fn toggle(&mut self, identity: ColorIdentity) {
+        if !self.hidden.remove(&identity) {
+            self.hidden.insert(identity);
+        }
+    }
+
+    fn is_hidden(&self, identity: ColorIdentity) -> bool {
+        self.hidden.contains(&identity)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ColorEntryStyle {
+    text_color: Color32,
+    strikethrough: bool,
 }
 
 #[derive(Default)]
@@ -135,6 +166,7 @@ pub struct StitchViewApp {
     show_colors: bool,
     show_grid: bool,
     dark_background: bool,
+    color_display: ColorDisplayState,
 }
 
 impl StitchViewApp {
@@ -251,6 +283,7 @@ impl StitchViewApp {
         match receiver.try_recv() {
             Ok(Ok(loaded)) => {
                 self.pattern = Some(loaded);
+                self.color_display = ColorDisplayState::default();
                 self.receiver = None;
                 self.loading_path = None;
                 self.fit_pending = true;
@@ -379,7 +412,7 @@ impl StitchViewApp {
         }
     }
 
-    fn color_panel(&self, ui: &mut Ui) {
+    fn color_panel(&mut self, ui: &mut Ui) {
         ui.heading("Used Colors");
         ui.separator();
 
@@ -399,7 +432,7 @@ impl StitchViewApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for used_color in used_colors {
-                    ui.horizontal(|ui| {
+                    let row = ui.horizontal(|ui| {
                         let (swatch_rect, swatch_response) =
                             ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::hover());
                         swatch_response.on_hover_text(format!(
@@ -415,12 +448,33 @@ impl StitchViewApp {
                             Stroke::new(1.0, Color32::from_rgb(90, 90, 90)),
                             egui::StrokeKind::Inside,
                         );
-                        ui.label(format!(
+                        let style = color_entry_style(
+                            &self.color_display,
+                            used_color.identity,
+                            ui.visuals().text_color(),
+                        );
+                        let mut text = RichText::new(format!(
                             "Color {}\n{} stitches",
                             used_color.first_color_index + 1,
                             used_color.stitch_count
-                        ));
+                        ))
+                        .color(style.text_color);
+                        if style.strikethrough {
+                            text = text.strikethrough();
+                        }
+                        ui.label(text);
                     });
+                    let response = ui.interact(
+                        row.response.rect,
+                        ui.make_persistent_id(("used-color", used_color.identity)),
+                        Sense::click(),
+                    );
+                    if response.clicked() {
+                        self.color_display.toggle(used_color.identity);
+                    }
+                    if response.hovered() {
+                        self.color_display.hovered = Some(used_color.identity);
+                    }
                     ui.add_space(4.0);
                 }
             });
@@ -550,26 +604,30 @@ impl StitchViewApp {
 
             let from = self.viewport.to_screen(movement.from);
             let to = self.viewport.to_screen(movement.to);
-            let color = loaded
-                .pattern
-                .colors
-                .get(movement.color_index)
-                .map_or(Color32::DARK_GRAY, |color| {
-                    Color32::from_rgb(color.r, color.g, color.b)
-                });
 
             match (movement.kind, thread_mode) {
                 (MovementKind::Jump, false) => {
                     paint_dashed_line(&painter, from, to, palette.jump, line_width);
                 }
                 (MovementKind::Stitch, false) => {
+                    let Some(color) = rendered_stitch_color(
+                        &loaded.pattern,
+                        movement.color_index,
+                        &self.color_display,
+                    ) else {
+                        continue;
+                    };
                     painter.line_segment([from, to], Stroke::new(line_width, color));
                 }
                 (MovementKind::Stitch, true) => {
-                    painter.line_segment([from, to], Stroke::new(line_width, color));
-                    let radius = line_width * 0.5;
-                    painter.circle_filled(from, radius, color);
-                    painter.circle_filled(to, radius, color);
+                    let Some(color) = rendered_stitch_color(
+                        &loaded.pattern,
+                        movement.color_index,
+                        &self.color_display,
+                    ) else {
+                        continue;
+                    };
+                    paint_thread_stitch(&painter, from, to, color, line_width);
                 }
                 (MovementKind::Jump, true) => unreachable!(),
             }
@@ -589,6 +647,7 @@ impl StitchViewApp {
 impl eframe::App for StitchViewApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.handle_dropped_files(ui);
+        self.color_display.hovered = None;
 
         if self.receiver.is_some() {
             ui.ctx().request_repaint();
@@ -665,12 +724,6 @@ fn navigation_direction(
 }
 
 fn grouped_used_colors(pattern: &EmbroideryPattern) -> Vec<UsedColor> {
-    #[derive(Hash, PartialEq, Eq)]
-    enum ColorIdentity {
-        Parsed(crate::model::ColorRgb),
-        Missing(usize),
-    }
-
     let mut positions = HashMap::<ColorIdentity, usize>::new();
     let mut used_colors = Vec::<UsedColor>::new();
 
@@ -698,6 +751,7 @@ fn grouped_used_colors(pattern: &EmbroideryPattern) -> Vec<UsedColor> {
             });
         positions.insert(identity, used_colors.len());
         used_colors.push(UsedColor {
+            identity,
             color,
             first_color_index: movement.color_index,
             stitch_count: 1,
@@ -705,6 +759,54 @@ fn grouped_used_colors(pattern: &EmbroideryPattern) -> Vec<UsedColor> {
     }
 
     used_colors
+}
+
+fn color_identity(pattern: &EmbroideryPattern, color_index: usize) -> ColorIdentity {
+    pattern
+        .colors
+        .get(color_index)
+        .copied()
+        .map(ColorIdentity::Parsed)
+        .unwrap_or(ColorIdentity::Missing(color_index))
+}
+
+fn color_entry_style(
+    display: &ColorDisplayState,
+    identity: ColorIdentity,
+    normal_text_color: Color32,
+) -> ColorEntryStyle {
+    let hidden = display.is_hidden(identity);
+    ColorEntryStyle {
+        text_color: if hidden {
+            Color32::GRAY
+        } else {
+            normal_text_color
+        },
+        strikethrough: hidden,
+    }
+}
+
+fn rendered_stitch_color(
+    pattern: &EmbroideryPattern,
+    color_index: usize,
+    display: &ColorDisplayState,
+) -> Option<Color32> {
+    let identity = color_identity(pattern, color_index);
+    if display.is_hidden(identity) {
+        return None;
+    }
+
+    let color = pattern
+        .colors
+        .get(color_index)
+        .map_or(Color32::DARK_GRAY, |color| {
+            Color32::from_rgb(color.r, color.g, color.b)
+        });
+    if display.hovered.is_some_and(|hovered| hovered != identity) {
+        Some(color.gamma_multiply(0.22))
+    } else {
+        Some(color)
+    }
 }
 
 fn paint_rulers(
@@ -1016,13 +1118,71 @@ fn paint_dashed_line(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color
     }
 }
 
+fn paint_thread_stitch(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32, width: f32) {
+    let shadow_offset = egui::vec2(width * 0.16, width * 0.2);
+    paint_rounded_stitch(
+        painter,
+        from + shadow_offset,
+        to + shadow_offset,
+        blend_color(color, Color32::BLACK, 0.62),
+        width * 1.06,
+    );
+
+    paint_rounded_stitch(
+        painter,
+        from,
+        to,
+        blend_color(color, Color32::BLACK, 0.3),
+        width,
+    );
+    paint_rounded_stitch(painter, from, to, color, width * 0.76);
+
+    let highlight_width = width * 0.2;
+    if highlight_width >= 0.35 {
+        let vector = to - from;
+        let highlight_offset = if vector.length_sq() > f32::EPSILON {
+            egui::vec2(-vector.y, vector.x).normalized() * width * 0.14
+        } else {
+            egui::vec2(-width * 0.1, -width * 0.1)
+        };
+        paint_rounded_stitch(
+            painter,
+            from + highlight_offset,
+            to + highlight_offset,
+            blend_color(color, Color32::WHITE, 0.42),
+            highlight_width,
+        );
+    }
+}
+
+fn paint_rounded_stitch(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32, width: f32) {
+    painter.line_segment([from, to], Stroke::new(width, color));
+    let radius = width * 0.5;
+    painter.circle_filled(from, radius, color);
+    painter.circle_filled(to, radius, color);
+}
+
+fn blend_color(base: Color32, target: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let blend = |base: u8, target: u8| {
+        (f32::from(base) + (f32::from(target) - f32::from(base)) * amount).round() as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        blend(base.r(), target.r()),
+        blend(base.g(), target.g()),
+        blend(base.b(), target.b()),
+        base.a(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::{
-        FileNavigation, NavigationDirection, format_dimension_mm, grouped_used_colors,
-        is_supported_file, navigation_direction, nice_ruler_step_mm,
+        ColorDisplayState, FileNavigation, NavigationDirection, blend_color, color_entry_style,
+        color_identity, format_dimension_mm, grouped_used_colors, is_supported_file,
+        navigation_direction, nice_ruler_step_mm, rendered_stitch_color,
     };
     use crate::model::{
         ColorRgb, EmbroideryPattern, Movement, MovementKind, PatternBounds, PatternPoint,
@@ -1136,6 +1296,124 @@ mod tests {
         assert_eq!(colors[0].stitch_count, 2);
         assert_eq!(colors[1].color, eframe::egui::Color32::from_rgb(1, 2, 4));
         assert_eq!(colors[1].stitch_count, 1);
+    }
+
+    #[test]
+    fn toggles_color_visibility_without_removing_list_entry_or_pattern_data() {
+        let pattern = pattern_with_colors(
+            vec![ColorRgb { r: 1, g: 2, b: 3 }, ColorRgb { r: 4, g: 5, b: 6 }],
+            &[0, 1, 0],
+        );
+        let used_colors = grouped_used_colors(&pattern);
+        let mut display = ColorDisplayState::default();
+
+        display.toggle(used_colors[0].identity);
+        assert!(display.is_hidden(used_colors[0].identity));
+        assert_eq!(grouped_used_colors(&pattern).len(), 2);
+        assert_eq!(
+            pattern
+                .movements
+                .iter()
+                .map(|movement| movement.color_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 0]
+        );
+
+        display.toggle(used_colors[0].identity);
+        assert!(!display.is_hidden(used_colors[0].identity));
+    }
+
+    #[test]
+    fn styles_hidden_color_entries_as_gray_and_struck_through() {
+        let pattern = pattern_with_colors(vec![ColorRgb { r: 1, g: 2, b: 3 }], &[0]);
+        let identity = color_identity(&pattern, 0);
+        let normal = eframe::egui::Color32::from_rgb(200, 201, 202);
+        let mut display = ColorDisplayState::default();
+
+        let visible_style = color_entry_style(&display, identity, normal);
+        assert_eq!(visible_style.text_color, normal);
+        assert!(!visible_style.strikethrough);
+
+        display.toggle(identity);
+        let hidden_style = color_entry_style(&display, identity, normal);
+        assert_eq!(hidden_style.text_color, eframe::egui::Color32::GRAY);
+        assert!(hidden_style.strikethrough);
+    }
+
+    #[test]
+    fn highlights_hovered_color_and_dims_other_stitches() {
+        let pattern = pattern_with_colors(
+            vec![
+                ColorRgb {
+                    r: 100,
+                    g: 120,
+                    b: 140,
+                },
+                ColorRgb {
+                    r: 40,
+                    g: 60,
+                    b: 80,
+                },
+            ],
+            &[0, 1],
+        );
+        let hovered = color_identity(&pattern, 0);
+        let display = ColorDisplayState {
+            hovered: Some(hovered),
+            ..ColorDisplayState::default()
+        };
+
+        assert_eq!(
+            rendered_stitch_color(&pattern, 0, &display),
+            Some(eframe::egui::Color32::from_rgb(100, 120, 140))
+        );
+        let dimmed = rendered_stitch_color(&pattern, 1, &display).unwrap();
+        assert!(dimmed.r() < 40);
+        assert!(dimmed.g() < 60);
+        assert!(dimmed.b() < 80);
+    }
+
+    #[test]
+    fn hidden_stitches_stay_hidden_during_hover_highlighting() {
+        let pattern = pattern_with_colors(
+            vec![
+                ColorRgb {
+                    r: 10,
+                    g: 20,
+                    b: 30,
+                },
+                ColorRgb {
+                    r: 40,
+                    g: 50,
+                    b: 60,
+                },
+            ],
+            &[0, 1],
+        );
+        let hidden = color_identity(&pattern, 0);
+        let hovered = color_identity(&pattern, 1);
+        let mut display = ColorDisplayState::default();
+        display.toggle(hidden);
+        display.hovered = Some(hovered);
+
+        assert_eq!(rendered_stitch_color(&pattern, 0, &display), None);
+        assert_eq!(
+            rendered_stitch_color(&pattern, 1, &display),
+            Some(eframe::egui::Color32::from_rgb(40, 50, 60))
+        );
+    }
+
+    #[test]
+    fn creates_visible_thread_edge_and_highlight_colors() {
+        let thread = eframe::egui::Color32::from_rgb(120, 80, 40);
+
+        let edge = blend_color(thread, eframe::egui::Color32::BLACK, 0.3);
+        let highlight = blend_color(thread, eframe::egui::Color32::WHITE, 0.42);
+
+        assert!(edge.r() < thread.r() && edge.g() < thread.g() && edge.b() < thread.b());
+        assert!(
+            highlight.r() > thread.r() && highlight.g() > thread.g() && highlight.b() > thread.b()
+        );
     }
 
     fn pattern_with_colors(colors: Vec<ColorRgb>, color_indices: &[usize]) -> EmbroideryPattern {
